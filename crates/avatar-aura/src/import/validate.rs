@@ -183,7 +183,7 @@ pub fn parse_stfs(data: &[u8], res: &mut ItemResult, expect_item: bool) -> Resul
     ));
     let mut files = Vec::new();
     for entry in package.entries().iter().filter(|e| !e.is_directory) {
-        if entry.size > 16 << 20 || entry.allocated_blocks > package.descriptor.total_block_count + 16 {
+        if entry.size > 16 << 20 || entry.size.div_ceil(stfs::BLOCK_SIZE) > package.descriptor.total_block_count {
             return refuse(format!(
                 "file entry {:?} claims absurd size {}",
                 entry.name, entry.size
@@ -214,9 +214,26 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
+/// Offset of an MZ stub whose `e_lfanew` leads to a PE header; the three magic bytes alone turn up by
+/// chance in LZX data.
+fn find_pe(blob: &[u8]) -> Option<usize> {
+    blob.windows(3)
+        .enumerate()
+        .filter(|(_, w)| *w == b"MZ\x90")
+        .map(|(i, _)| i)
+        .find(|&i| {
+            i + 0x40 <= blob.len()
+                && blob[i..]
+                    .get(le32(blob, i + 0x3C) as usize..)
+                    .is_some_and(|pe| pe.starts_with(b"PE\0\0"))
+        })
+}
+
 pub fn scan_signatures(blob: &[u8], label: &str) -> Result<()> {
-    let patterns: [&[u8]; 6] = [
-        b"MZ\x90",
+    if let Some(i) = find_pe(blob) {
+        return refuse(format!("{label}: Windows executable at {i}"));
+    }
+    let patterns: [&[u8]; 5] = [
         b"This program cannot",
         b"XEX2",
         b"PK\x03\x04",
@@ -809,9 +826,31 @@ fn probe_reason(probe: &ItemResult, fallback: &str) -> String {
     }
 }
 
-/// A package with award items needs a valid game icon before anything is written; `None` without awards.
-pub fn require_game_icon(results: &[ItemResult], icon: &Path) -> Result<Option<Vec<u8>>> {
-    if !results.iter().any(|r| r.is_award) {
+/// Whether `<closet>/titles` already holds art for a title.
+pub fn has_title_icon(closet: &Path, title_id: &str) -> bool {
+    let dir = closet.join("titles");
+    ICON_EXTS
+        .iter()
+        .any(|ext| dir.join(format!("{title_id}.{ext}")).is_file())
+}
+
+/// The title ids of the award items whose game has no icon in the closet yet, sorted.
+pub fn titles_without_icon(results: &[ItemResult], closet: &Path) -> Vec<String> {
+    let mut titles: Vec<String> = results
+        .iter()
+        .filter(|r| r.is_award)
+        .map(|r| format!("{:08X}", r.title_id))
+        .filter(|title| !has_title_icon(closet, title))
+        .collect();
+    titles.sort();
+    titles.dedup();
+    titles
+}
+
+/// Award games without art in the closet need a valid game icon before anything is written; `None` when no
+/// title needs one.
+pub fn require_game_icon(titles: &[String], icon: &Path) -> Result<Option<Vec<u8>>> {
+    if titles.is_empty() {
         return Ok(None);
     }
     if icon.as_os_str().is_empty() {
@@ -869,6 +908,16 @@ mod tests {
             Some("00000008-0004-c172-caeb-f9c44d5308c9")
         );
         assert!(guid_from_stem("asset_v2").is_none());
+    }
+
+    #[test]
+    fn executables_need_a_pe_header() {
+        let mut blob = vec![0u8; 0x200];
+        blob[0x20..0x23].copy_from_slice(b"MZ\x90");
+        blob[0x5C] = 0x80;
+        assert!(scan_signatures(&blob, "blob").is_ok());
+        blob[0xA0..0xA4].copy_from_slice(b"PE\0\0");
+        assert!(scan_signatures(&blob, "blob").is_err());
     }
 
     #[test]

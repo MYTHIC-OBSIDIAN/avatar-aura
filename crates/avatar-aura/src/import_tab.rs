@@ -328,7 +328,7 @@ impl ImportTab {
         self.award_open = widgets::dialog(ctx, "award-dialog", "Avatar award icons", |ui| {
             widgets::muted(
                 ui,
-                "Award imports require a game icon. You can also replace an installed game's icon here.",
+                "The first award import for a game requires its icon. You can also replace an installed game's icon here.",
             );
             ui.add_space(12.0);
             widgets::path_row(

@@ -2,6 +2,11 @@
 
 Desktop tool for Xbox 360 avatars for use with [AvatarEditorRecomp](https://github.com/panedivitasei/AvatarEditorRecomp)
 
+This is a fork of [panedivitasei/avatar-aura](https://github.com/panedivitasei/avatar-aura) with import fixes:
+- Items whose file table reserves more blocks than the package holds now import (was `claims absurd size`).
+- The executable check looks for a real PE header, so compressed model data no longer trips it by chance.
+- A game's award icon is only asked for once, and an icon already in the closet is kept.
+
 **Export**
 - Load your saved avatar and preview it with materials and animations.
 - Plays every AE face and body animation. 

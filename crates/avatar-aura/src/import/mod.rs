@@ -87,7 +87,8 @@ pub fn perform(paths: &[PathBuf], closet: &Path, icon: &Path, install: bool) -> 
             });
         }
         let io = |e: std::io::Error| PackageError(e.to_string());
-        let icon_bytes = validate::require_game_icon(&results, icon)?;
+        let titles = validate::titles_without_icon(&results, closet);
+        validate::require_game_icon(&titles, icon)?;
         let mut written = Vec::new();
         for r in &results {
             written.extend(closet::write_item_files(r, closet).map_err(io)?);
@@ -96,25 +97,20 @@ pub fn perform(paths: &[PathBuf], closet: &Path, icon: &Path, install: bool) -> 
         let (award_action, award_files) = closet::update_awards(&results, closet).map_err(io)?;
         written.extend(index_files);
         written.extend(award_files);
-        if icon_bytes.is_some() {
-            let mut titles: Vec<String> = results
-                .iter()
-                .filter(|r| r.is_award)
-                .map(|r| format!("{:08X}", r.title_id))
-                .collect();
-            titles.sort();
-            titles.dedup();
-            for title in titles {
-                written.push(validate::install_title_icon(closet, &title, icon)?);
-            }
+        for title in &titles {
+            written.push(validate::install_title_icon(closet, title, icon)?);
         }
         log.extend(written.iter().map(|f| format!("wrote {}", f.display())));
         log.push(format!("index: {index_action}"));
         if let Some(action) = award_action {
             log.push(format!("awards: {action}"));
         }
-        if !icon.as_os_str().is_empty() && icon_bytes.is_none() {
-            log.push("note: icon ignored, this container holds no avatar awards".into());
+        if !icon.as_os_str().is_empty() && titles.is_empty() {
+            log.push(if results.iter().any(|r| r.is_award) {
+                "note: kept the game icon already in the closet".into()
+            } else {
+                "note: icon ignored, this container holds no avatar awards".into()
+            });
         }
         Ok(Outcome {
             ok: true,
@@ -202,6 +198,67 @@ pub fn bake_mannequin_preview(item: &ItemResult, pack: &Path, dir: &Path) -> any
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A minimal one-file item package whose file table reserves `allocated` blocks.
+    fn item_package(allocated: u8) -> Vec<u8> {
+        let mut strb = vec![0u8; 26];
+        strb[..4].copy_from_slice(b"STRB");
+        strb[22] = 1;
+        strb[23] = 4;
+        strb.extend([0; 6]);
+        let mut d = vec![0u8; 0xD000];
+        d[..4].copy_from_slice(b"LIVE");
+        d[0x342] = 0x97;
+        d[0x343] = 0x1A;
+        d[0x344..0x348].copy_from_slice(&0x9000u32.to_be_bytes());
+        d[0x360..0x364].copy_from_slice(&0x4D53_08CEu32.to_be_bytes());
+        d[0x37B] = 1;
+        d[0x37C] = 1;
+        d[0x398] = 2;
+        for block in 0..2 {
+            let o = 0xA000 + block * 0x18 + 0x14;
+            d[o..o + 4].copy_from_slice(&0x80FF_FFFFu32.to_be_bytes());
+        }
+        let e = 0xB000;
+        d[e..e + 12].copy_from_slice(b"asset_v2.bin");
+        d[e + 0x28] = 12;
+        d[e + 0x29] = allocated;
+        d[e + 0x2C] = allocated;
+        d[e + 0x2F] = 1;
+        d[e + 0x32..e + 0x34].copy_from_slice(&[0xFF, 0xFF]);
+        d[e + 0x34..e + 0x38].copy_from_slice(&(strb.len() as u32).to_be_bytes());
+        d[0xC000..0xC000 + strb.len()].copy_from_slice(&strb);
+        d
+    }
+
+    #[test]
+    fn imports_items_with_leftover_block_counts_and_keeps_title_icons() {
+        let dir = std::env::temp_dir().join(format!("aura-import-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let closet = dir.join("closet");
+        std::fs::create_dir_all(closet.join("titles")).unwrap();
+        let shirt = dir.join("00000008B36B32D1C4FA74534D5307E6");
+        let award = dir.join("00000008000741B1C1829C8F4D5308CE");
+        std::fs::write(&shirt, item_package(96)).unwrap();
+        std::fs::write(&award, item_package(96)).unwrap();
+        let none = Path::new("");
+
+        let outcome = perform(&[shirt], &closet, none, true);
+        assert!(outcome.ok, "{:?}", outcome.log);
+        // An award still needs an icon while its game has none.
+        assert!(!perform(std::slice::from_ref(&award), &closet, none, true).ok);
+
+        let art = closet.join("titles").join("4D5308CE.gif");
+        std::fs::write(&art, b"GIF89a kept as it is").unwrap();
+        let other = dir.join("other.gif");
+        std::fs::write(&other, b"GIF89a another game").unwrap();
+        for icon in [none, other.as_path()] {
+            let outcome = perform(std::slice::from_ref(&award), &closet, icon, true);
+            assert!(outcome.ok, "{:?}", outcome.log);
+            assert_eq!(std::fs::read(&art).unwrap(), b"GIF89a kept as it is");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn previews_a_closet_item_on_the_mannequin() {
