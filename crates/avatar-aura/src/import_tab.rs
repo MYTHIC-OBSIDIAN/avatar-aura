@@ -39,6 +39,23 @@ pub struct ImportTab {
     preview_scenes: HashMap<usize, (Arc<Scene>, PathBuf)>,
 }
 
+/// The games an icon can be set for: those with awards in the closet, then those of the loaded award items.
+fn award_choices(installed: &[(String, String)], loaded: &[ItemResult]) -> Vec<(String, String)> {
+    let mut out = installed.to_vec();
+    for item in loaded.iter().filter(|r| r.is_award) {
+        let id = format!("{:08X}", item.title_id);
+        if !out.iter().any(|(known, _)| *known == id) {
+            let name = if item.title_name.is_empty() {
+                format!("The game that awarded {}", item.name)
+            } else {
+                item.title_name.clone()
+            };
+            out.push((id, name));
+        }
+    }
+    out
+}
+
 impl ImportTab {
     pub fn new(viewport: Viewport) -> Self {
         Self {
@@ -252,10 +269,17 @@ impl ImportTab {
             Msg::ImportWritten(outcome) => {
                 self.busy = false;
                 self.show_outcome(&outcome, true);
+                let closet = paths::expand(&settings.import_closet);
+                let missing = import::validate::titles_without_icon(&self.results, &closet);
+                if let (false, true, Some(title)) = (outcome.ok, settings.icon_path.is_empty(), missing.first()) {
+                    self.award_title = title.clone();
+                    self.award_open = true;
+                }
                 self.refresh_titles(jobs, settings);
             }
             Msg::TitleIcon(outcome) => {
                 self.show_outcome(&outcome, false);
+                self.award_open &= !outcome.ok;
                 self.status = if outcome.ok {
                     "Game icon installed.".into()
                 } else {
@@ -328,7 +352,7 @@ impl ImportTab {
         self.award_open = widgets::dialog(ctx, "award-dialog", "Avatar award icons", |ui| {
             widgets::muted(
                 ui,
-                "The first award import for a game requires its icon. You can also replace an installed game's icon here.",
+                "Awards need their game's icon. Choose an image and the game, then Set icon. Games from the loaded items are listed too.",
             );
             ui.add_space(12.0);
             widgets::path_row(
@@ -340,17 +364,16 @@ impl ImportTab {
             );
             ui.add_space(24.0);
             let label = |id: &str, name: &str| format!("{} ({id})", if name.is_empty() { id } else { name });
-            let current = self
-                .titles
+            let titles = award_choices(&self.titles, &self.results);
+            let current = titles
                 .iter()
                 .find(|(id, _)| *id == self.award_title)
                 .map(|(id, name)| label(id, name))
-                .unwrap_or_else(|| "Choose an installed game".into());
-            let mut options = vec!["Choose an installed game".to_string()];
-            options.extend(self.titles.iter().map(|(id, name)| label(id, name)));
-            let titles = &self.titles;
+                .unwrap_or_else(|| "Choose a game".into());
+            let mut options = vec!["Choose a game".to_string()];
+            options.extend(titles.iter().map(|(id, name)| label(id, name)));
             let award_title = &mut self.award_title;
-            install = widgets::field_row(ui, "Installed game", "Set icon", true, |ui, w| {
+            install = widgets::field_row(ui, "Game", "Set icon", true, |ui, w| {
                 if let Some(k) = widgets::select(ui, "award-title", &current, &options, w) {
                     *award_title = k
                         .checked_sub(1)
@@ -501,6 +524,10 @@ impl ImportTab {
             ui.horizontal(|ui| {
                 if widgets::button(ui, "Avatar award icons", Kind::Short, true).clicked() {
                     self.award_open = true;
+                    let loaded = award_choices(&[], &self.results);
+                    if let (true, Some((id, _))) = (self.award_title.is_empty(), loaded.first()) {
+                        self.award_title = id.clone();
+                    }
                     self.refresh_titles(jobs, settings);
                 }
                 ui.add_space(8.0);
@@ -532,5 +559,28 @@ impl ImportTab {
                 );
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loaded_awards_are_offered_before_they_are_installed() {
+        let item = |title_id, is_award| ItemResult {
+            title_id,
+            is_award,
+            ..ItemResult::default()
+        };
+        let loaded = [
+            item(0x4D53_08CE, true),
+            item(0x4D53_08CE, true),
+            item(0x4D53_085B, false),
+        ];
+        let ids = |v: Vec<(String, String)>| v.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+        assert_eq!(ids(award_choices(&[], &loaded)), ["4D5308CE"]);
+        let installed = [("4D5308CE".to_string(), "Halo Waypoint".to_string())];
+        assert_eq!(award_choices(&installed, &loaded), installed);
     }
 }
